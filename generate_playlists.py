@@ -362,14 +362,33 @@ def fetch_channel_list(proxy, retries=3):
         except: continue
     return []
 
+def iter_tubi_categories(json_data):
+    """Yield category dicts from Tubi's contentIdsByContainer.
+
+    Tubi has served this as a dict of {container: [categories]} and, more
+    recently, as a plain list (of categories or of category lists), so
+    accept any of these shapes.
+    """
+    containers = json_data.get('epg', {}).get('contentIdsByContainer') or {}
+    if isinstance(containers, dict):
+        containers = list(containers.values())
+    stack = list(containers)
+    while stack:
+        item = stack.pop(0)
+        if isinstance(item, dict):
+            if 'contents' in item:
+                yield item
+            else:
+                stack.extend(v for v in item.values() if isinstance(v, (list, dict)))
+        elif isinstance(item, list):
+            stack[0:0] = item
+
 def create_group_mapping(json_data):
     group_mapping = {}
-    content_ids_by_container = json_data.get('epg', {}).get('contentIdsByContainer', {})
-    for container_list in content_ids_by_container.values():
-        for category in container_list:
-            group_name = category.get('name', 'Other')
-            for content_id in category.get('contents', []):
-                group_mapping[str(content_id)] = group_name
+    for category in iter_tubi_categories(json_data):
+        group_name = category.get('name') or 'Other'
+        for content_id in category.get('contents') or []:
+            group_mapping[str(content_id)] = group_name
     return group_mapping
 
 def fetch_epg_data(channel_list):
@@ -438,10 +457,13 @@ def generate_tubi_m3u():
     if not json_data: return
 
     channel_list = []
-    content_ids_by_container = json_data.get('epg', {}).get('contentIdsByContainer', {})
-    for container_list in content_ids_by_container.values():
-        for category in container_list:
-            channel_list.extend(category.get('contents', []))
+    for category in iter_tubi_categories(json_data):
+        for content_id in category.get('contents') or []:
+            if content_id not in channel_list:
+                channel_list.append(content_id)
+    if not channel_list:
+        logger.warning("Tubi: no channels found in page data, skipping")
+        return
 
     epg_data = fetch_epg_data(channel_list)
     if epg_data:
@@ -455,9 +477,16 @@ def generate_tubi_m3u():
 
 if __name__ == "__main__":
     cleanup_output_dir()
-    generate_pluto_m3u()
-    generate_plex_m3u()
-    generate_samsungtvplus_m3u()
-    generate_tubi_m3u()
-    generate_roku_m3u()
+    failures = []
+    for generator in (generate_pluto_m3u, generate_plex_m3u, generate_samsungtvplus_m3u,
+                      generate_tubi_m3u, generate_roku_m3u):
+        try:
+            generator()
+        except Exception:
+            logger.exception(f"{generator.__name__} failed")
+            failures.append(generator.__name__)
+    if failures:
+        logger.error(f"Failed sources: {', '.join(failures)}")
+    if len(failures) == 5:
+        raise SystemExit(1)
 
